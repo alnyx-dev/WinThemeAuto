@@ -232,7 +232,7 @@ Notes:
 - **Previews (bounded RAM):** the Appearance tab shows shell thumbnails (`IShellItemImageFactory`, 320×180) instead of full decodes — a 4K photo costs kilobytes, not tens of megabytes. Files under 8 MB fall back to direct load when no thumbnail provider exists.
 - **Lock screen (optional):** per-mode lock image via WinRT (`TrySetLockScreenImageAsync`, `LockScreen` fallback, STA-safe) — no admin, per-user. Custom lock path wins; empty falls back to the desktop wallpaper/theme image.
 - **Accent sync (optional):** per-mode accent applied through the same `SetUserColorPreference` path Settings uses (proper `AccentPalette` included; direct registry writes as fallback), then broadcast like a theme switch. Honors your `ColorPrevalence` setting — it won't force accent onto the taskbar if you turned that off.
-- **Live refresh:** posts `WM_THEMECHANGED` and refreshes the taskbars immediately. A background worker sends `WM_SETTINGCHANGE (ImmersiveColorSet)` and retries after 200 ms of quiet.
+- **Live refresh:** refreshes the primary and secondary taskbars first. Each window receives `WM_SETTINGCHANGE (ImmersiveColorSet)` before `WM_THEMECHANGED`. The background worker repeats the notification after 200 ms without a new request.
 - **Scheduler:** at each scheduled switch (plus a 60 s safety net for clock changes and sleep/resume) the app computes the *desired* theme for `now` and applies it only if the registry doesn't already match (avoids redundant writes).
 - **Fixed mode:** a circular time-interval check — handles both same-day (`07:00→19:00`) and overnight (`20:00→06:00`) ranges.
 - **Sun mode:** offline solar calculation (mean anomaly → ecliptic longitude → transit → hour angle, `-0.833°` zenith correction) per date + longitude/latitude. Returns `Normal { rise, set }`, `PolarDay`, or `PolarNight`.
@@ -396,6 +396,10 @@ Around 10 MB idle. Wallpaper previews are capped shell thumbnails (320×180), so
 | Accent not visible on taskbar | Enable **Show accent color on Start and taskbar** in Windows Settings → Personalization → Colors. |
 
 ## 📜 Changelog
+
+### v0.7.1
+
+- Improved live theme switching for Start and taskbars across monitors. Windows processes the color change before the app requests a theme refresh, without restarting Explorer.
 
 ### v0.7.0
 

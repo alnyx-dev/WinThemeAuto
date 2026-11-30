@@ -105,7 +105,7 @@ fn run_cli(target: Option<Theme>) -> anyhow::Result<()> {
     }
     let want = target
         .unwrap_or_else(|| theme::effective_current(cfg.change_apps, cfg.change_system).toggled());
-    if let Err(e) = theme::apply(want, cfg.change_apps, cfg.change_system) {
+    if let Err(e) = theme::apply_standalone(want, cfg.change_apps, cfg.change_system) {
         log::error(format!("cli switch failed: {e:#}"));
         eprintln!("Failed to switch theme: {e}");
         std::process::exit(1);

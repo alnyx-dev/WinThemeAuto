@@ -57,10 +57,11 @@ pub fn shaded_palette(color: u32) -> [u8; 32] {
 }
 
 pub fn apply(color: u32) -> Result<()> {
-    if system_api(color)? {
-        return Ok(());
+    if !system_api(color)? {
+        fallback_registry(color)?;
     }
-    fallback_registry(color)
+    crate::theme::notify_updated();
+    Ok(())
 }
 
 fn system_api(color: u32) -> Result<bool> {
@@ -122,7 +123,6 @@ fn fallback_registry(color: u32) -> Result<()> {
             vtype: REG_BINARY,
         },
     )?;
-    crate::theme::notify_updated();
     Ok(())
 }
 

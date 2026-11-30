@@ -2,12 +2,12 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use windows_sys::w;
-use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+use windows_sys::core::w;
+use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, PostMessageW, SendMessageTimeoutW, SystemParametersInfoW, HWND_BROADCAST,
-    SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, WM_SETTINGCHANGE,
-    WM_THEMECHANGED,
+    EnumWindows, GetClassNameW, PostMessageW, SendMessageTimeoutW, SystemParametersInfoW,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+    SPI_SETDESKWALLPAPER, WM_SETTINGCHANGE, WM_THEMECHANGED,
 };
 use winreg::{enums::*, RegKey};
 
@@ -90,8 +90,23 @@ pub fn display_theme(
 }
 
 pub fn apply(theme: Theme, apps: bool, system: bool) -> Result<()> {
+    if write_theme(theme, apps, system)? {
+        notify_updated();
+    }
+    Ok(())
+}
+
+pub fn apply_standalone(theme: Theme, apps: bool, system: bool) -> Result<()> {
+    if write_theme(theme, apps, system)? {
+        // This CLI process may exit before a background sender can run.
+        refresh_windows();
+    }
+    Ok(())
+}
+
+fn write_theme(theme: Theme, apps: bool, system: bool) -> Result<bool> {
     if !apps && !system {
-        return Ok(());
+        return Ok(false);
     }
     let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(KEY)?;
     let v = theme.reg_value();
@@ -101,8 +116,7 @@ pub fn apply(theme: Theme, apps: bool, system: bool) -> Result<()> {
     if system {
         key.set_value("SystemUsesLightTheme", &v)?;
     }
-    notify_updated();
-    Ok(())
+    Ok(true)
 }
 
 pub fn notify_updated() {
@@ -112,22 +126,17 @@ pub fn notify_updated() {
     };
     static NOTIFY: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
 
-    // Queue the pointer-free notification immediately, including for one-shot CLI calls.
-    post_theme_changed();
-    refresh_taskbars();
-
     let notifier = NOTIFY.get_or_init(|| {
         let (send, receive) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
             while receive.recv().is_ok() {
                 loop {
-                    broadcast_color_change();
+                    refresh_windows();
                     match receive.recv_timeout(Duration::from_millis(200)) {
                         // A new change supersedes the retry. Notify immediately.
                         Ok(()) => continue,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            broadcast_color_change();
-                            post_theme_changed();
+                            refresh_windows();
                             break;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -138,10 +147,6 @@ pub fn notify_updated() {
         send
     });
     let _ = notifier.try_send(());
-}
-
-fn post_theme_changed() {
-    unsafe { PostMessageW(HWND_BROADCAST, WM_THEMECHANGED, 0, 0) };
 }
 
 pub fn set_wallpaper(path: &Path) -> Result<()> {
@@ -164,35 +169,67 @@ pub fn set_wallpaper(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn broadcast_color_change() {
-    let param: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
-    unsafe {
-        SendMessageTimeoutW(
-            HWND_BROADCAST,
-            WM_SETTINGCHANGE,
-            0,
-            param.as_ptr() as isize,
-            SMTO_ABORTIFHUNG,
-            1000,
-            std::ptr::null_mut(),
-        );
+fn refresh_windows() {
+    #[derive(Default)]
+    struct Windows {
+        taskbars: Vec<HWND>,
+        other: Vec<HWND>,
+    }
+
+    unsafe extern "system" fn collect_window(hwnd: HWND, data: LPARAM) -> i32 {
+        let windows = unsafe { &mut *(data as *mut Windows) };
+        let mut class = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+        let name = &class[..len.max(0) as usize];
+        if is_taskbar(name) {
+            windows.taskbars.push(hwnd);
+        } else {
+            windows.other.push(hwnd);
+        }
+        1
+    }
+
+    let mut windows = Windows::default();
+    unsafe { EnumWindows(Some(collect_window), &mut windows as *mut Windows as LPARAM) };
+    for hwnd in windows.taskbars.into_iter().chain(windows.other) {
+        // Let this window process the color change before it rebuilds its theme resources.
+        // A busy or unresponsive window is retried on the next pass.
+        let delivered = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_SETTINGCHANGE,
+                0,
+                w!("ImmersiveColorSet") as LPARAM,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                100,
+                std::ptr::null_mut(),
+            )
+        };
+        if delivered != 0 {
+            unsafe { PostMessageW(hwnd, WM_THEMECHANGED, 0, 0) };
+        }
     }
 }
 
-fn refresh_taskbars() {
-    const CLASSES: [*const u16; 2] = [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")];
-    unsafe {
-        for class in CLASSES {
-            let mut prev = std::ptr::null_mut();
-            loop {
-                let hwnd = FindWindowExW(std::ptr::null_mut(), prev, class, std::ptr::null());
-                if hwnd.is_null() {
-                    break;
-                }
-                PostMessageW(hwnd, WM_THEMECHANGED, 0, 0);
-                InvalidateRect(hwnd, std::ptr::null(), 1);
-                prev = hwnd;
-            }
+fn is_taskbar(class: &[u16]) -> bool {
+    ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"]
+        .iter()
+        .any(|name| class.iter().copied().eq(name.encode_utf16()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_taskbar;
+
+    #[test]
+    fn recognizes_primary_and_secondary_taskbars() {
+        for class in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+            assert!(is_taskbar(&class.encode_utf16().collect::<Vec<_>>()));
         }
+        assert!(!is_taskbar(
+            &"Windows.UI.Core.CoreWindow"
+                .encode_utf16()
+                .collect::<Vec<_>>()
+        ));
     }
 }
